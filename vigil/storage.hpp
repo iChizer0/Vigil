@@ -207,9 +207,16 @@ public:
 
     vg_sta_e setConfig(const StorageConfig &cfg) noexcept
     {
-        const std::unique_lock lock(_config_mutex);
-        if (_config != cfg)
-            _config = cfg;
+        for (const auto &blacklisted_dev_path: vigil::constants::kStorageDevPathBlacklist)
+        {
+            if (cfg.target_enabled_slot_dev_path == blacklisted_dev_path)
+                return EPERM;
+        }
+        {
+            const std::unique_lock lock(_config_mutex);
+            if (_config != cfg)
+                _config = cfg;
+        }
         return 0;
     }
 

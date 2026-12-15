@@ -86,6 +86,10 @@ static inline constexpr const std::array<const char *, 7> kTMDayNamesMap = {
     "Sat",
 };
 
+static inline constexpr const std::array<const char *, 1> kStorageDevPathBlacklist = {
+    "/dev/mmcblk0p8",
+};
+
 } // namespace vigil::constants
 
 #endif
