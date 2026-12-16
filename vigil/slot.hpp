@@ -333,9 +333,9 @@ public:
         return 0;
     }
 
-    // For a Slot leaving the storage map: disables it and, unless internal, unmounts it on this thread, before the map
-    // lets it go, since the last reference may be released after a new Slot for the same device mounted the same
-    // path. Runs once, and a dropped Slot is never enabled again.
+    // For a Slot leaving the storage map: disables it and, unless internal, unmounts it on the requesting thread. The
+    // caller keeps its own reference through this call, and Storage orders removal and replacement so this unmount
+    // precedes a new mount at the same path. Its threads are joined here before that reference goes. Runs once.
     vg_sta_e drop() noexcept
     {
         const std::unique_lock lock(_mutex);
@@ -1369,12 +1369,18 @@ private:
                         return Execute("fsck", { "-p", dev_path.string() })(&sig);
                     },
                     std::cref(_dev_path), std::cref(sig));
-                // Wait for fsck to complete or stop signal
+                // A canceled repair must not keep a disable's manager join behind a fixer that ignores SIGTERM.
                 while (fix_future.wait_for(kFsckFixProbeInterval) != std::future_status::ready)
                 {
                     if (_stop_token.load(std::memory_order_acquire))
                     {
                         sig.store(SIGTERM, std::memory_order_release);
+                        if (fix_future.wait_for(kFsckTerminateGracePeriod) != std::future_status::ready)
+                        {
+                            VG_LOG(_ctx.log, VG_LOG_LEVEL_WARN, "Fsck fix for device ", _dev_path,
+                                " did not exit after SIGTERM, sending SIGKILL");
+                            sig.store(SIGKILL, std::memory_order_release);
+                        }
                         break;
                     }
                 }
@@ -1825,6 +1831,7 @@ private:
     };
     static inline constexpr const std::chrono::milliseconds kMountProbeInterval = std::chrono::milliseconds(100);
     static inline constexpr const std::chrono::milliseconds kFsckFixProbeInterval = std::chrono::milliseconds(100);
+    static inline constexpr const std::chrono::seconds kFsckTerminateGracePeriod = std::chrono::seconds(3);
     static inline constexpr const std::chrono::milliseconds kMkfsFixProbeInterval = std::chrono::milliseconds(100);
     static inline constexpr const std::chrono::milliseconds kManagerProbeInterval = std::chrono::milliseconds(500);
     static inline constexpr const size_t kManagerRecoveryMaxAttempts = 5;
