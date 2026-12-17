@@ -239,7 +239,9 @@ public:
             if (mount_table == nullptr)
                 return Result::ErrorIO;
             bool found = false;
-            while (struct ::mntent *mount_entry = ::getmntent(mount_table))
+            struct ::mntent entry;
+            char line[4096];
+            while (struct ::mntent *mount_entry = ::getmntent_r(mount_table, &entry, line, sizeof(line)))
             {
                 if (mount_entry->mnt_fsname == nullptr)
                     continue;

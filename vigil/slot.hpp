@@ -146,6 +146,11 @@ public:
         return _enabled.load(std::memory_order_acquire);
     }
 
+    inline bool isStopping() const noexcept
+    {
+        return _enabled.load(std::memory_order_acquire) && _stop_token.load(std::memory_order_acquire);
+    }
+
     inline bool isFormatting() const noexcept
     {
         return _state.load(std::memory_order_acquire) == SlotState::Formatting;
@@ -279,9 +284,9 @@ public:
 
     vg_sta_e enable() noexcept
     {
-        const std::unique_lock lock(_mutex);
-        if (_state.load() == SlotState::Formatting)
+        if (isFormatting())
             return EBUSY;
+        const std::unique_lock lock(_mutex);
         if (_dropped) // an older copy of the storage map may still name it
             return ECANCELED;
 
@@ -321,13 +326,25 @@ public:
         return 0;
     }
 
+    // Neither a format nor a check in flight (fsck, mount) is waited for: the answer is EBUSY until it has ended, so
+    // the storage manager, which tries again on its next pass, keeps handling device events meanwhile. A format runs
+    // to its end; a check is asked to stop, and admission closes. A call that read the state just before either began
+    // still waits for it.
     vg_sta_e disable() noexcept
     {
-        const std::unique_lock lock(_mutex);
-        if (_state.load() == SlotState::Formatting)
+        if (isFormatting())
             return EBUSY;
-        if (_dropped) // drop() disabled it; an older copy of the storage map may still name it
+        const std::unique_lock lock(_mutex);
+        if (_dropped)
             return 0;
+        if (_state.load() == SlotState::FilesystemChecking)
+        {
+            if (!_stop_token.exchange(true, std::memory_order_acq_rel))
+                VG_LOG(_ctx.log, VG_LOG_LEVEL_INFO, "Stopping the filesystem check of storage slot for device path ",
+                    _dev_path, " before disabling it");
+            closeAdmission();
+            return EBUSY;
+        }
         disableInternal();
         doFsync();
         return 0;
@@ -335,12 +352,12 @@ public:
 
     // For a Slot leaving the storage map: disables it and, unless internal, unmounts it on the requesting thread. The
     // caller keeps its own reference through this call, and Storage orders removal and replacement so this unmount
-    // precedes a new mount at the same path. Its threads are joined here before that reference goes. Runs once.
+    // precedes a new mount at the same path. Its threads are joined here before that reference goes. Runs once. Unlike
+    // enable and disable it waits for a format, on the lock: a Slot let go under format would keep its threads, and
+    // mount and unmount later at a path that may be another Slot's by then.
     vg_sta_e drop() noexcept
     {
         const std::unique_lock lock(_mutex);
-        if (_state.load() == SlotState::Formatting)
-            return EBUSY;
         if (_dropped)
             return 0;
         disableInternal();
@@ -1369,7 +1386,8 @@ private:
                         return Execute("fsck", { "-p", dev_path.string() })(&sig);
                     },
                     std::cref(_dev_path), std::cref(sig));
-                // A canceled repair must not keep a disable's manager join behind a fixer that ignores SIGTERM.
+                // A canceled repair must not keep a join of this thread, or a disable that waits for the check to end,
+                // behind a fixer that ignores SIGTERM.
                 while (fix_future.wait_for(kFsckFixProbeInterval) != std::future_status::ready)
                 {
                     if (_stop_token.load(std::memory_order_acquire))

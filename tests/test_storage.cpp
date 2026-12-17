@@ -5,7 +5,7 @@
 // /dev/vigil-test-bounce, /mnt/rc_vigil-test-bounce, and /dev/vigil-test-internal, which they require absent, and one
 // case's directory under /dev/shm, which it removes. No device exists but one case's zero-filled file, on which blkid
 // finds no filesystem (it must stay so: a Slot mounts a device it recognizes). One case times a wait, since what it
-// pins is the absence of work over time.
+// pins is the absence of work over time, and one works from a directory of its own, which it leaves again.
 
 #include <atomic>
 #include <cerrno>
@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -129,6 +130,45 @@ struct SlotTestAccess
     {
         slot._state.store(SlotState::Ready, std::memory_order_release);
         slot._registration.store(slot._ctx.slot_admission.open(slot), std::memory_order_release);
+    }
+
+    // Enabled, registered, and inside its check by hand, with no thread of its own to end it: what `enable` and the
+    // manager's mount step do for a Slot over a device with a dirty filesystem.
+    static void enterCheck(Slot &slot)
+    {
+        slot._enabled.store(true, std::memory_order_release);
+        slot._registration.store(slot._ctx.slot_admission.open(slot), std::memory_order_release);
+        slot._state.store(SlotState::FilesystemChecking, std::memory_order_release);
+    }
+
+    // The end of that check, as the manager leaves one that a stop cut short.
+    static void endCheck(Slot &slot)
+    {
+        slot._state.store(SlotState::Error, std::memory_order_release);
+    }
+
+    // Inside a format by hand, as formatFileSystem keeps a Slot through mkfs: FORMATTING, with its lock taken, which
+    // the caller holds in place of the format's thread. With `enabled`, enabled and registered by hand first, with no
+    // thread of its own.
+    static std::unique_lock<std::shared_mutex> enterFormat(Slot &slot, bool enabled)
+    {
+        std::unique_lock lock(slot._mutex);
+        if (enabled)
+        {
+            slot._enabled.store(true, std::memory_order_release);
+            slot._registration.store(slot._ctx.slot_admission.open(slot), std::memory_order_release);
+        }
+        slot._state.store(SlotState::Formatting, std::memory_order_release);
+        return lock;
+    }
+
+    // The end of that format, as one that succeeded leaves the Slot; a second call does nothing.
+    static void endFormat(Slot &slot, std::unique_lock<std::shared_mutex> &lock)
+    {
+        if (!lock.owns_lock())
+            return;
+        slot._state.store(SlotState::NotMounted, std::memory_order_release);
+        lock.unlock();
     }
 
     // The UUID the probe would read from a device.
@@ -261,8 +301,8 @@ std::chrono::microseconds ProcessCpuTime()
 }
 
 // The unmount callbacks of one case: how many, the last one's thread and mount path; and, when armed, a hold inside
-// the next callback, which keeps an eject inside Slot::drop with the Slot's locks taken, between its lookup and its
-// erase.
+// the next callback, which keeps an eject, between its lookup and its erase, or a removal inside Slot::drop with the
+// Slot's locks taken.
 struct UnmountRecorder
 {
     static void callback(const char *, const char *mount_path)
@@ -369,6 +409,19 @@ private:
     {
         static std::atomic<bool> b = false;
         return b;
+    }
+};
+
+// Lets a thread held inside the unmount callback go and joins it, also when a required check throws.
+struct HeldThread
+{
+    std::thread &thread;
+
+    ~HeldThread()
+    {
+        UnmountRecorder::release();
+        if (thread.joinable())
+            thread.join();
     }
 };
 
@@ -529,7 +582,7 @@ struct FailingThumbnail
 
 } // namespace
 
-VG_TEST_CASE(a_removed_slot_is_disabled_and_its_admission_closed_before_the_map_drops_it)
+VG_TEST_CASE(a_removed_slot_is_disabled_and_its_admission_closed_by_its_removal)
 {
     // The test's own reference stands for a copy of the map taken by getStatus on another thread, so the map's
     // reference is not the last one.
@@ -546,7 +599,7 @@ VG_TEST_CASE(a_removed_slot_is_disabled_and_its_admission_closed_before_the_map_
 
     StorageTestAccess::remove(storage, f.dev);
     VG_CHECK(!StorageTestAccess::holds(storage, f.dev));
-    VG_CHECK(!SlotTestAccess::ownsThreads(*slot)); // joined on the removing thread, before the map let the Slot go
+    VG_CHECK(!SlotTestAccess::ownsThreads(*slot)); // joined on the removing thread, which held the Slot through it
     VG_CHECK_EQ(storage.getStatus().slots_status.size(), size_t { 0 });
     VG_CHECK(!slot->isEnabled());
     VG_CHECK_EQ(slot->registration(), uint64_t { 0 });
@@ -813,7 +866,7 @@ VG_TEST_CASE(a_selector_that_matches_several_slots_enables_one_and_keeps_the_ena
     VG_CHECK(!a->isEnabled() && !b->isEnabled() && f.registered(nullptr));
 }
 
-VG_TEST_CASE(an_eject_or_a_removal_unmounts_the_slot_on_its_own_thread_before_the_map_lets_it_go)
+VG_TEST_CASE(an_eject_or_a_removal_unmounts_the_slot_on_its_own_thread_before_it_returns)
 {
     // Over no device the unmount itself fails, since nothing is mounted, so the callback is what the case observes.
     UnmountRecorder::clear();
@@ -870,16 +923,7 @@ VG_TEST_CASE(an_eject_erases_only_the_slot_it_dropped)
     UnmountRecorder::armHold();
     vg_sta_e ejected = -1;
     std::thread eject([&] { ejected = storage.ejectSlot(f.dev); });
-    struct Release // lets the held eject go and joins it, also when a required check throws
-    {
-        std::thread &eject;
-        ~Release()
-        {
-            UnmountRecorder::release();
-            if (eject.joinable())
-                eject.join();
-        }
-    } release { eject };
+    const HeldThread release { eject };
     VG_REQUIRE(WaitFor([] { return UnmountRecorder::held(); }));
     auto replacement = f.makeSlot(); // the re-added device's Slot, built by the pass once the removal erased the old
     StorageTestAccess::replace(storage, replacement);
@@ -895,6 +939,154 @@ VG_TEST_CASE(an_eject_erases_only_the_slot_it_dropped)
     StorageTestAccess::remove(storage, f.dev); // its own removal, on this thread
     VG_CHECK_EQ(UnmountRecorder::count(), 2);
     VG_CHECK(!StorageTestAccess::holds(storage, f.dev));
+}
+
+VG_TEST_CASE(a_removed_slot_leaves_the_map_before_its_drop_has_finished)
+{
+    // The removal is held inside the unmount callback, that is inside its drop, which may wait on a check: the device
+    // is gone, and the status lists it no longer.
+    UnmountRecorder::clear();
+    Fixture f(FixtureOptions { .on_unmount_cb = &UnmountRecorder::callback });
+    Storage storage(StorageConfig(std::string(f.dev), std::string()), *f.ctx, /*run_manager_thread*/ false);
+    auto slot = f.makeSlot();
+    StorageTestAccess::add(storage, slot);
+    VG_REQUIRE(slot->enable() == 0);
+
+    UnmountRecorder::armHold();
+    std::thread removal([&] { StorageTestAccess::remove(storage, f.dev); });
+    {
+        const HeldThread release { removal };
+        VG_REQUIRE(WaitFor([] { return UnmountRecorder::held(); }));
+        VG_CHECK(!StorageTestAccess::holds(storage, f.dev));
+        VG_CHECK_EQ(storage.getStatus().slots_status.size(), size_t { 0 });
+    }
+    VG_CHECK_EQ(UnmountRecorder::count(), 1);
+    VG_CHECK(!slot->isEnabled());
+    VG_CHECK(!SlotTestAccess::ownsThreads(*slot));
+}
+
+VG_TEST_CASE(a_switch_does_not_wait_for_a_filesystem_check_and_finishes_once_it_has_ended)
+{
+    // A check needs a filesystem to repair and mount, so the case puts a Slot into one by hand. The switch asks the
+    // check to stop, closes the Slot's admission, and answers EBUSY on every pass, with nothing disabled or enabled,
+    // also while the Slot is selected again; once the check has ended, one pass disables the Slot and enables the
+    // other.
+    LogRecorder::clear();
+    Fixture f(FixtureOptions { .log_cb = &LogRecorder::callback });
+    Storage storage(StorageConfig(std::string(f.dev), std::string()), *f.ctx, /*run_manager_thread*/ false);
+    auto checking = f.makeSlot();
+    auto other = std::make_shared<Slot>(*f.ctx, f.root + "/no-such-other", f.root + "/no-such-other-mnt",
+        /*removable*/ true, /*internal*/ false, "DCIM");
+    StorageTestAccess::add(storage, checking);
+    StorageTestAccess::add(storage, other);
+    SlotTestAccess::enterCheck(*checking);
+    VG_CHECK(!checking->isStopping() && f.registered(checking.get()));
+    const auto select = [&](const std::shared_ptr<Slot> &slot) {
+        VG_CHECK_EQ(storage.setConfig(StorageConfig(slot->devPath().string(), std::string())), 0);
+        return StorageTestAccess::sync(storage);
+    };
+
+    VG_CHECK_EQ(select(other), EBUSY);
+    VG_CHECK(checking->isEnabled() && checking->isStopping() && !other->isEnabled());
+    VG_CHECK(f.registered(nullptr));                      // closed at the request, before the other's opens
+    VG_CHECK_EQ(StorageTestAccess::sync(storage), EBUSY); // on every pass while the check runs
+    VG_CHECK_EQ(select(checking), EBUSY);                 // selected again: its stop is finished first
+    VG_CHECK_EQ(select(other), EBUSY);
+    VG_CHECK(checking->isEnabled() && checking->isStopping() && !other->isEnabled());
+    VG_CHECK(LogRecorder::contains("Stopping the filesystem check"));
+
+    SlotTestAccess::endCheck(*checking);
+    VG_CHECK_EQ(StorageTestAccess::sync(storage), 0);
+    VG_CHECK(!checking->isEnabled() && !checking->isStopping());
+    VG_CHECK(other->isEnabled() && f.registered(other.get()));
+}
+
+VG_TEST_CASE(a_switch_does_not_wait_for_a_format_and_finishes_once_it_has_ended)
+{
+    // A format needs a device, so the case keeps a Slot as formatFileSystem does through mkfs: FORMATTING, with its
+    // lock held, here by the case's own thread. A pass that waited for that lock would not return, so each pass during
+    // a format runs on a thread of its own, with a bound. The switch meets the format from both sides: away from the
+    // enabled Slot under it, and to a never-enabled Slot under it. Either way every pass answers EBUSY at once and
+    // logs no failure, and the pass after the format's end finishes the switch.
+    LogRecorder::clear();
+    Fixture f(FixtureOptions { .log_cb = &LogRecorder::callback });
+    Storage storage(StorageConfig(std::string(f.dev), std::string()), *f.ctx, /*run_manager_thread*/ false);
+    const auto make = [&](const char *name) {
+        auto slot = std::make_shared<Slot>(*f.ctx, f.root + "/no-such-" + name, f.root + "/no-such-mnt-" + name,
+            /*removable*/ true, /*internal*/ false, "DCIM");
+        StorageTestAccess::add(storage, slot);
+        return slot;
+    };
+    auto a = make("a"), b = make("b"), c = make("c");
+    const auto select = [&](const std::shared_ptr<Slot> &slot) {
+        VG_CHECK_EQ(storage.setConfig(StorageConfig(slot->devPath().string(), std::string())), 0);
+    };
+    // One pass, as the storage manager's thread makes it. ETIMEDOUT stands for a pass that waited for the format,
+    // which is then ended so that the pass returns.
+    const auto pass = [&](Slot &formatting, std::unique_lock<std::shared_mutex> &format) -> vg_sta_e {
+        auto result = std::async(std::launch::async, [&] { return StorageTestAccess::sync(storage); });
+        if (result.wait_for(std::chrono::seconds(10)) == std::future_status::ready)
+            return result.get();
+        SlotTestAccess::endFormat(formatting, format);
+        return ETIMEDOUT;
+    };
+
+    // Away: `a` is enabled and being formatted when the selection moves to `b`. The format is left alone.
+    auto format = SlotTestAccess::enterFormat(*a, /*enabled*/ true);
+    select(b);
+    VG_CHECK_EQ(pass(*a, format), EBUSY);
+    VG_CHECK_EQ(pass(*a, format), EBUSY); // on every pass while the format runs
+    VG_CHECK(a->isEnabled() && !a->isStopping() && f.registered(a.get()) && !b->isEnabled());
+    select(a); // selected again: nothing was stopped, so nothing is left to finish
+    VG_CHECK_EQ(pass(*a, format), 0);
+    select(b);
+    VG_CHECK_EQ(pass(*a, format), EBUSY);
+    VG_CHECK(!LogRecorder::contains("Failed to disable storage slot"));
+    SlotTestAccess::endFormat(*a, format);
+    VG_CHECK_EQ(StorageTestAccess::sync(storage), 0);
+    VG_CHECK(!a->isEnabled() && b->isEnabled() && f.registered(b.get()));
+
+    // To: `c`, never enabled, is being formatted when the selection moves to it from `b`, which is disabled at once.
+    format = SlotTestAccess::enterFormat(*c, /*enabled*/ false);
+    select(c);
+    VG_CHECK_EQ(pass(*c, format), EBUSY);
+    VG_CHECK(!b->isEnabled() && !c->isEnabled() && f.registered(nullptr));
+    VG_CHECK_EQ(pass(*c, format), EBUSY);
+    VG_CHECK(!LogRecorder::contains("Failed to enable storage slot"));
+    SlotTestAccess::endFormat(*c, format);
+    VG_CHECK_EQ(StorageTestAccess::sync(storage), 0);
+    VG_CHECK(c->isEnabled() && f.registered(c.get()));
+
+    // Any other refusal stays a failure: here a dropped Slot, which a copy of the map may still name.
+    VG_CHECK_EQ(c->drop(), 0);
+    VG_CHECK_EQ(StorageTestAccess::sync(storage), ECANCELED);
+    VG_CHECK(LogRecorder::contains("Failed to enable storage slot"));
+}
+
+VG_TEST_CASE(a_removal_waits_for_a_format_and_then_drops_the_slot)
+{
+    // A Slot kept as a format keeps it, as in the case above, is removed on a thread of its own. Its entry goes
+    // first, which shows the removal has reached the drop; the drop then waits for the format where enable and disable
+    // answer EBUSY, and once the format has ended the Slot is disabled and unmounted by its removal. A Slot let go
+    // undropped would keep its threads, and mount and unmount at a path that may be another Slot's by then.
+    UnmountRecorder::clear();
+    Fixture f(FixtureOptions { .on_unmount_cb = &UnmountRecorder::callback });
+    Storage storage(StorageConfig(std::string(f.dev), std::string()), *f.ctx, /*run_manager_thread*/ false);
+    auto slot = f.makeSlot();
+    StorageTestAccess::add(storage, slot);
+    auto format = SlotTestAccess::enterFormat(*slot, /*enabled*/ true);
+
+    std::thread removal([&] { StorageTestAccess::remove(storage, f.dev); });
+    const auto removing_thread = removal.get_id();
+    VG_CHECK(WaitFor([&] { return !StorageTestAccess::holds(storage, f.dev); }));
+    VG_CHECK_EQ(storage.getStatus().slots_status.size(), size_t { 0 });
+    VG_CHECK_EQ(UnmountRecorder::count(), 0);
+    SlotTestAccess::endFormat(*slot, format);
+    removal.join();
+    VG_CHECK_EQ(UnmountRecorder::count(), 1);
+    VG_CHECK(UnmountRecorder::thread() == removing_thread);
+    VG_CHECK(!slot->isEnabled() && f.registered(nullptr));
+    VG_CHECK_EQ(slot->enable(), ECANCELED);
 }
 
 VG_TEST_CASE(a_disable_syncs_the_filesystem_at_the_mount_path)
@@ -1178,6 +1370,77 @@ VG_TEST_CASE(a_child_is_stopped_whatever_the_host_does_with_sigterm)
     VG_REQUIRE(::sigaction(SIGTERM, &previous, nullptr) == 0);
     VG_CHECK_EQ(blocked, -SIGTERM);
     VG_CHECK_EQ(ignored, -SIGTERM);
+}
+
+VG_TEST_CASE(two_dirty_flag_reads_at_once_each_see_the_whole_mount_table)
+{
+    // FSCK::dirty answers ErrorMounted for a path the mount table lists. The table is matched by the path's spelling,
+    // so a file named as a filesystem that the table lists by a bare name (sysfs, proc), opened from the working
+    // directory, stands for a mounted device without one. While a second thread reads the flag of a path the table
+    // does not list, every read of the first must still find its line: with one entry for the whole process, as
+    // getmntent keeps it, the second's walk overwrites the first's, which then takes the device for unmounted. Two
+    // free processors show that within this many reads; without them the thread sanitizer still reports the shared
+    // entry.
+    std::vector<std::string> names;
+    {
+        std::ifstream mounts("/proc/mounts");
+        for (std::string entry; std::getline(mounts, entry);)
+            if (const auto name = entry.substr(0, entry.find(' '));
+                !name.empty() && name.find_first_of("/\\") == std::string::npos)
+                names.push_back(name);
+    }
+    VG_REQUIRE(!names.empty());
+    std::string listed; // the name on the fewest lines, each of which a miss must lose
+    size_t fewest = 0;
+    for (const auto &candidate: names)
+    {
+        size_t lines = 0;
+        for (const auto &name: names)
+            lines += name == candidate;
+        if (listed.empty() || lines < fewest)
+        {
+            listed = candidate;
+            fewest = lines;
+        }
+    }
+
+    const std::string root = MakeTempDir();
+    struct Restore // the working directory, and the temporary one removed, also when a required check throws
+    {
+        std::filesystem::path previous;
+        const std::string &root;
+
+        ~Restore()
+        {
+            std::error_code ec;
+            std::filesystem::current_path(previous, ec);
+            std::filesystem::remove_all(root, ec);
+        }
+    } restore { std::filesystem::current_path(), root };
+    std::filesystem::current_path(root);
+    const std::string unlisted = "unlisted"; // a sector of zeros: read only once the table was walked to its end
+    std::ofstream { listed };
+    std::ofstream(unlisted, std::ios::binary) << std::string(512, '\0');
+    VG_REQUIRE(utils::FSCK(listed, "vfat").dirty() == utils::FSCK::Result::ErrorMounted);
+    VG_REQUIRE(utils::FSCK(unlisted, "vfat").dirty() == utils::FSCK::Result::ErrorMagic);
+
+    std::atomic<bool> stop = false;
+    std::atomic<bool> walking = false;
+    std::thread other([&] {
+        while (!stop.load())
+        {
+            utils::FSCK(unlisted, "vfat").dirty();
+            walking = true;
+        }
+    });
+    const bool walked = WaitFor([&] { return walking.load(); });
+    size_t missed = 0;
+    for (int i = 0; i < 20000; ++i)
+        missed += utils::FSCK(listed, "vfat").dirty() != utils::FSCK::Result::ErrorMounted;
+    stop = true;
+    other.join();
+    VG_CHECK(walked);
+    VG_CHECK_EQ(missed, size_t { 0 });
 }
 
 VG_TEST_CASE(a_failed_automatic_task_leaves_no_file_in_the_cache)

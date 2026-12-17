@@ -503,27 +503,26 @@ private:
         }
     }
 
-    // Drops the Slot before the map lets it go, as ejectSlot does: its threads are joined first, so the last reference
-    // is never released on one of them (a status copy in a FILE callback), and it is unmounted, unless internal, before
-    // the pass below may build a new Slot at the same mount path. The device is gone, so the entry goes either way, and
-    // only this thread inserts, so the erase cannot hit a replacement.
+    // The device is gone, so its entry goes first and the status stops listing it while its Slot is still stopping.
+    // The Slot is then dropped on this thread, which keeps its own reference through it: its threads are joined before
+    // that reference goes, so the last one is never released on one of them (a status copy in a FILE callback), and it
+    // is unmounted, unless internal, before the pass below may build a new Slot at the same mount path.
     void removeSlot(const std::string &dev_path) noexcept
     {
         std::shared_ptr<Slot> slot;
         {
-            const std::shared_lock lock(_slots_mutex);
+            const std::unique_lock lock(_slots_mutex);
             if (const auto it = _slots.find(dev_path); it != _slots.end())
-                slot = it->second;
+            {
+                slot = std::move(it->second);
+                _slots.erase(it);
+            }
         }
         if (!slot)
             return;
         if (const auto ret = slot->drop(); ret != 0)
             VG_LOG(_ctx.log, VG_LOG_LEVEL_WARN, "Failed to disable storage slot with device path ", dev_path,
                 ", code: ", ret);
-        {
-            const std::unique_lock lock(_slots_mutex);
-            _slots.erase(dev_path);
-        }
         slot.reset();
         VG_LOG(_ctx.log, VG_LOG_LEVEL_INFO, "Removed storage slot for device ", dev_path);
     }
@@ -543,8 +542,11 @@ private:
     }
 
     // Enables the selected Slot only after every other enabled Slot was disabled, which joins its threads and cancels
-    // its pending tasks, so a task never moves to another device. Of several matching Slots (cloned cards sharing a
-    // UUID), the one already enabled stays the target.
+    // its pending tasks, so a task never moves to another device. A Slot that is being formatted answers EBUSY to
+    // either call until the format has ended, and one that is checking its filesystem answers it to the disable until
+    // the check has stopped: the pass ends there, and the next one tries again, also when the checking Slot was
+    // selected again meanwhile. Of several matching Slots (cloned cards sharing a UUID), the one already enabled stays
+    // the target.
     vg_sta_e syncEnabledSlotWithConfig()
     {
         const auto current_cfg = getConfig();
@@ -565,7 +567,7 @@ private:
             const std::shared_lock lock2(_slots_mutex);
             for (const auto &[_, s]: _slots)
             {
-                if (isSelectedSlot(s, current_cfg) && !(target_slot && target_slot->isEnabled()))
+                if (isSelectedSlot(s, current_cfg) && !s->isStopping() && !(target_slot && target_slot->isEnabled()))
                     target_slot = s;
                 else if (s->isEnabled())
                     enabled_slots_without_target.emplace_back(s);
@@ -574,11 +576,7 @@ private:
         for (const auto &slot: enabled_slots_without_target)
         {
             if (const auto ret = slot->disable(); ret != 0)
-            {
-                VG_LOG(_ctx.log, VG_LOG_LEVEL_WARN, "Failed to disable storage slot with device path ", slot->devPath(),
-                    ", code: ", ret);
                 return ret;
-            }
         }
         if (!target_slot)
             return 0;
@@ -588,8 +586,9 @@ private:
             VG_RETURN_ON_EJECTION();
             if (const auto ret = target_slot->enable(); ret != 0)
             {
-                VG_LOG(_ctx.log, VG_LOG_LEVEL_WARN, "Failed to enable storage slot with device path ",
-                    target_slot->devPath(), ", code: ", ret);
+                if (ret != EBUSY)
+                    VG_LOG(_ctx.log, VG_LOG_LEVEL_WARN, "Failed to enable storage slot with device path ",
+                        target_slot->devPath(), ", code: ", ret);
                 return ret;
             }
         }

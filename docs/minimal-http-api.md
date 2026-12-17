@@ -413,6 +413,7 @@ Notes:
 - The quota limit and rotation take effect from `CONFIGURED` on and are stored per slot: one slot's settings do not affect another's.
 - The quota limit is not always fully usable: when the free space is less than `iQuotaLimitBytes` minus `iQuotaUsedBytes`, the free space is the limit, and with rotation on the oldest files are deleted when the usable space runs out.
 - Vigil mounts and unmounts the slots as needed and formats one only on a `FORMAT` request. One slot is enabled at a time: enabling one disables the one enabled before.
+- An enabled slot that is in `FORMATTING` or `FILESYSTEM_CHECKING` when it loses the selection finishes its format, or ends its check, first: it reports `bEnabled` until then, and a newly selected slot is enabled after that. A slot selected while it is in `FORMATTING` is enabled once its format has ended; the slot enabled before it is disabled at the selection, so none is enabled meanwhile.
 - Changing many files directly under the record data directory of an enabled slot can interfere with the storage system; remove files through Storage Control.
 - A slot takes time to move between states; watch `eState` to see when it is ready.
 - `bDirty`: the filesystem may need a check (fsck) before use, for example after a removal without an unmount or after write errors. It is not mounted automatically until repaired; enabling the slot attempts the repair (`fsck -p`).
