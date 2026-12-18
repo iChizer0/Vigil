@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <blkid/blkid.h>
 #include <fcntl.h>
 #include <linux/netlink.h>
 #include <sys/socket.h>
@@ -42,12 +43,37 @@ using namespace vigil::slot;
 
 class Storage
 {
+private:
+    static inline const std::vector<std::string> BlacklistedUUIDs() noexcept
+    {
+        try
+        {
+            std::vector<std::string> uuids;
+            for (const auto &blacklisted_dev_path: vigil::constants::kStorageDevPathBlacklist)
+            {
+                blkid_probe pr = blkid_new_probe_from_filename(blacklisted_dev_path);
+                if (!pr)
+                    continue;
+                const char *uuid = nullptr;
+                if (blkid_probe_lookup_value(pr, "UUID", &uuid, nullptr) == 0 && uuid && std::strlen(uuid) > 0)
+                    uuids.emplace_back(uuid);
+                blkid_free_probe(pr);
+            }
+            uuids.shrink_to_fit();
+            return uuids;
+        }
+        catch (...)
+        {
+            return {};
+        }
+    }
+
 public:
     // `run_manager_thread == false` is a test seam: no thread; tests drive the Slot map through StorageTestAccess.
     Storage(const StorageConfig &cfg, Context &ctx, bool run_manager_thread = true)
         : _ctx(ctx), _data_dir_path(kDataDirDefaultPath), _config_mutex(), _config(cfg), _stop_token(false),
           _manager_thread(nullptr), _ejection_in_progress(false), _slots_mutex(), _slots(), _netlink_fd(-1),
-          _initial_scan_done(false)
+          _initial_scan_done(false), _blacklisted_uuids(BlacklistedUUIDs())
     {
         // Check data directory name validity (non-empty, not slash or dot)
         if (_ctx.c_api.storage.data_directory_path)
@@ -207,11 +233,23 @@ public:
 
     vg_sta_e setConfig(const StorageConfig &cfg) noexcept
     {
-        for (const auto &blacklisted_dev_path: vigil::constants::kStorageDevPathBlacklist)
+        if (!cfg.target_enabled_slot_dev_path.empty())
         {
-            if (cfg.target_enabled_slot_dev_path == blacklisted_dev_path)
-                return EPERM;
+            for (const auto &blacklisted_dev_path: vigil::constants::kStorageDevPathBlacklist)
+            {
+                if (cfg.target_enabled_slot_dev_path == blacklisted_dev_path)
+                    return EPERM;
+            }
         }
+        if (!cfg.target_enabled_slot_uuid.empty())
+        {
+            for (const auto &blacklisted_uuid: _blacklisted_uuids)
+            {
+                if (cfg.target_enabled_slot_uuid == blacklisted_uuid)
+                    return EPERM;
+            }
+        }
+
         {
             const std::unique_lock lock(_config_mutex);
             if (_config != cfg)
@@ -618,6 +656,8 @@ private:
 
     int _netlink_fd;
     bool _initial_scan_done;
+
+    const std::vector<std::string> _blacklisted_uuids;
 };
 
 } // namespace vigil::storage
