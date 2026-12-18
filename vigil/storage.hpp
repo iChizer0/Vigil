@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <execution>
 #include <filesystem>
 #include <fstream>
 #include <list>
@@ -125,6 +126,7 @@ public:
 
     StorageStatus getStatus() const
     {
+        std::mutex status_mutex;
         auto status = StorageStatus(_data_dir_path);
         const auto current_cfg = getConfig();
         std::unordered_map<std::string, std::shared_ptr<Slot>> slots;
@@ -132,14 +134,17 @@ public:
             const std::shared_lock lock(_slots_mutex);
             slots = _slots;
         }
-        for (const auto &[_, slot]: slots)
-        {
+        std::for_each(std::execution::par_unseq, slots.begin(), slots.end(), [&](const auto &pair) {
+            const auto &slot = pair.second;
             if (!slot)
-                continue;
+                return;
             auto sta = slot->getStatus();
             sta.selected = isSelectedSlot(slot, current_cfg);
-            status.slots_status.emplace_back(std::move(sta));
-        }
+            {
+                const std::lock_guard lock(status_mutex);
+                status.slots_status.emplace_back(std::move(sta));
+            }
+        });
         return status;
     }
 
