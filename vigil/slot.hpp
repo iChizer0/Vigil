@@ -95,9 +95,9 @@ public:
           _internal(internal), _data_dir_path(std::move(data_dir_path)), _info_mutex(), _label(), _uuid(), _type(),
           _mutex(), _op_mutex(), _enabled(false), _failure(false), _stop_token(false), _on_destruction(false),
           _dropped(false), _manager_thread(nullptr), _photo_worker_thread(nullptr), _video_worker_thread(nullptr),
-          _state(SlotState::NotFormattedOrFormatUnsupported), _fsck(FSCK::Result::ErrorUnknown), _stats(),
-          _quota_limit_bytes(-1), _quota_rotate(true), _index_manager(nullptr), _writer_task_count(0), _rotating(false),
-          _write_stats(), _relay(ctx, _mount_path / _data_dir_path)
+          _last_status_probe(), _state(SlotState::NotFormattedOrFormatUnsupported), _fsck(FSCK::Result::ErrorUnknown),
+          _stats(), _quota_limit_bytes(-1), _quota_rotate(true), _index_manager(nullptr), _writer_task_count(0),
+          _rotating(false), _write_stats(), _relay(ctx, _mount_path / _data_dir_path)
     {
         VG_LOG(_ctx.log, VG_LOG_LEVEL_DEBUG, "Creating storage slot for device path ", _dev_path, " at mount path ",
             _mount_path, ", removable: ", _removable ? "true" : "false");
@@ -231,7 +231,7 @@ public:
         const auto is_enabled = isEnabled();
         auto state = _state.load(std::memory_order_acquire);
         if (!is_enabled && state != SlotState::Formatting)
-            state = probeInitialStatusAndGetState();
+            state = probeInitialStatusAndGetState(false);
         std::optional<std::string> label, uuid, format;
         {
             std::shared_lock lock(_info_mutex);
@@ -1140,7 +1140,7 @@ private:
                && kSupportedFileSystemTypes.find(*_type) != kSupportedFileSystemTypes.end();
     }
 
-    SlotState probeInitialStatusAndGetState() const noexcept
+    SlotState doStatusProbeAndGetState() const noexcept
     {
         if (!probeDeviceOnline())
             return SlotState::Error;
@@ -1161,10 +1161,23 @@ private:
         return SlotState::Configured;
     }
 
+    SlotState probeInitialStatusAndGetState(bool force_update) const noexcept
+    {
+        if (!force_update)
+        {
+            if (_last_status_probe.load(std::memory_order_acquire) + kStatusProbeDelay
+                > std::chrono::steady_clock::now())
+                return _state.load(std::memory_order_acquire);
+        }
+        const auto state = doStatusProbeAndGetState();
+        _last_status_probe.store(std::chrono::steady_clock::now(), std::memory_order_release);
+        return state;
+    }
+
     bool ensureStateResetToInitial() noexcept
     {
         auto state = _state.load(std::memory_order_acquire);
-        return _state.compare_exchange_strong(state, probeInitialStatusAndGetState(), std::memory_order_acq_rel,
+        return _state.compare_exchange_strong(state, probeInitialStatusAndGetState(true), std::memory_order_acq_rel,
             std::memory_order_acquire);
     }
 
@@ -1847,6 +1860,7 @@ private:
         "fat",
         "vfat",
     };
+    static inline constexpr const std::chrono::seconds kStatusProbeDelay = std::chrono::seconds(5);
     static inline constexpr const std::chrono::milliseconds kMountProbeInterval = std::chrono::milliseconds(100);
     static inline constexpr const std::chrono::milliseconds kFsckFixProbeInterval = std::chrono::milliseconds(100);
     static inline constexpr const std::chrono::seconds kFsckTerminateGracePeriod = std::chrono::seconds(3);
@@ -1903,6 +1917,8 @@ private:
     std::unique_ptr<std::thread> _video_worker_thread;
 
     // Shared slot state machine
+    alignas(kHardwareDestructiveInterferenceSize) mutable std::atomic<
+        std::chrono::steady_clock::time_point> _last_status_probe;
     alignas(kHardwareDestructiveInterferenceSize) std::atomic<SlotState> _state;
 
     // Filesystem check flag
